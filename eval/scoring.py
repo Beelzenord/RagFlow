@@ -104,6 +104,35 @@ def score(case: dict, answer: str, cited: list[str]) -> dict:
     return {"passed": passed, "checks": checks, "reasons": reasons}
 
 
+def score_search(case: dict, passages: list[dict], market_name: str | None) -> dict:
+    """For /search (the Claude connector), which returns passages, not an answer:
+
+    - retrieval   one of the expected documents is among the passages
+    - market      with a market chosen, every passage is for everyone or
+                  names that market - the filter Claude relies on
+
+    The answer checks (include, exclude, language, not_covered) need an answer,
+    which Claude writes, so they do not apply here.
+    """
+    reasons: list[str] = []
+    checks: dict[str, bool | None] = {}
+    names = [p.get("filename") or "" for p in passages]
+    expected = [d.lower() for d in case.get("documents") or []]
+    if expected:
+        checks["retrieval"] = any(n.lower() in expected for n in names)
+        if not checks["retrieval"]:
+            reasons.append(f"expected {', '.join(case['documents'])} among the passages")
+    else:
+        checks["retrieval"] = None
+    if case.get("market") and market_name:
+        stray = [p for p in passages if p.get("applies_to") and market_name not in p["applies_to"]]
+        checks["market"] = not stray
+        reasons.extend(f"{p.get('filename')} applies to {p['applies_to']}, not {market_name}" for p in stray)
+    else:
+        checks["market"] = None
+    return {"passed": all(v is not False for v in checks.values()), "checks": checks, "reasons": reasons}
+
+
 def summarise(results: list[dict]) -> dict:
     """Pass rates overall and per check, over the cases each check applies to."""
     out: dict[str, dict[str, int]] = {"cases": {"passed": 0, "total": 0}}

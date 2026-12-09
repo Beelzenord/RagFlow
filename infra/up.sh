@@ -201,6 +201,34 @@ create_or_update_app "$WEB_APP" external 80 0
 create_or_update_app "$INGEST_APP" internal 80 1
 create_or_update_app "$QUERY_APP" internal 80 1
 
+# The Claude connector: reachable from the internet (claude.ai calls it), so it
+# gets only the secret it uses - the service key for the query app - and no
+# plain-HTTP ingress.
+if mcp_enabled; then
+  require_mcp_settings
+  if az containerapp show --name "$MCP_APP" --resource-group "$RESOURCE_GROUP" >/dev/null 2>&1; then
+    echo "  reuse $MCP_APP"
+    az containerapp secret set --name "$MCP_APP" --resource-group "$RESOURCE_GROUP" \
+      --secrets "service-api-key=$SERVICE_API_KEY" --output none
+  else
+    echo "  create $MCP_APP (placeholder image; deploy.sh replaces it)"
+    az containerapp create \
+      --name "$MCP_APP" \
+      --resource-group "$RESOURCE_GROUP" \
+      --environment "$ACA_ENV" \
+      --image mcr.microsoft.com/k8se/quickstart:latest \
+      --ingress external \
+      --target-port 80 \
+      --min-replicas 1 \
+      --max-replicas 2 \
+      --secrets "service-api-key=$SERVICE_API_KEY" \
+      --registry-server "$ACR_LOGIN_SERVER" \
+      --registry-username "$ACR_USER" \
+      --registry-password "$ACR_PASS" \
+      --output none
+  fi
+fi
+
 echo "→ allow HTTP between apps (so INGESTION_URL=http://$INGEST_APP works)"
 for app in "$WEB_APP" "$INGEST_APP" "$QUERY_APP"; do
   az containerapp ingress update \

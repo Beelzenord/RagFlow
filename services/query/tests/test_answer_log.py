@@ -118,7 +118,8 @@ class SummaryTests(unittest.TestCase):
             row("e", coverage="partial"),
         ])
         self.assertEqual(got, {"total": 5, "answered": 1, "partial": 1, "not_covered": 1,
-                               "no_hits": 1, "pending": 1, "up": 1, "down": 1})
+                               "no_hits": 1, "searched": 0, "pending": 1, "up": 1, "down": 1,
+                               "claude": 0})
 
     def test_nothing_asked(self) -> None:
         self.assertEqual(set(summarize([]).values()), {0})

@@ -34,6 +34,7 @@ from .answer_log import (
     INSIGHTS_ROW_CAP,
     INSIGHTS_SQL,
     PURGE_SQL,
+    SEARCH_INSERT_SQL,
     cited_document_ids,
     coverage_prompt,
     current_sources,
@@ -379,6 +380,26 @@ async def _retrieve_and_format(
 ) -> tuple[list[Citation], str | None]:
     """Run hybrid retrieval and build the LLM user prompt.
 
+    Returns (citations, user_prompt). user_prompt is None when nothing matched,
+    in which case the caller should short-circuit with NO_HITS_ANSWER.
+
+    `search_query` is what gets retrieved on (the standalone rewrite of a
+    follow-up); the prompt still shows the user's own wording.
+    """
+    rows, audiences, chosen_market = await _retrieve(req, embedder, search_query, llm)
+    if not rows:
+        return [], None
+    return _format_sources(req, rows, audiences, chosen_market)
+
+
+async def _retrieve(
+    req: QueryRequest,
+    embedder: EmbeddingClient,
+    search_query: str | None = None,
+    llm: LLMClient | None = None,
+) -> tuple[list[Any], dict[str, dict[str, list]], str | None]:
+    """Run hybrid retrieval, with no answer in mind. /query and /search share it.
+
     Two retrievers cover the same filtered candidates: pgvector cosine for
     meaning, and a tsvector match for literal tokens. They fail in different
     places - vector search is poor at OCR numbers, org numbers and fuse
@@ -391,11 +412,8 @@ async def _retrieve_and_format(
     terms is already a hard filter on the lexical side, and a chunk found by
     its invoice number is exactly the hit a cosine floor would discard.
 
-    Returns (citations, user_prompt). user_prompt is None when nothing matched,
-    in which case the caller should short-circuit with NO_HITS_ANSWER.
-
-    `search_query` is what gets retrieved on (the standalone rewrite of a
-    follow-up); the prompt still shows the user's own wording.
+    Returns (rows, who each document is for, the asker's market by name), with
+    rows already reranked and cut to top_k; no rows when nothing matched.
     """
     query_text = search_query or req.question
     try:
@@ -479,7 +497,7 @@ async def _retrieve_and_format(
         rows = (await session.execute(text(sql), params)).mappings().all()
 
     if not rows:
-        return [], None
+        return [], {}, None
 
     audiences, chosen_market = await _audience_context(rows, req)
     if reranking:
@@ -490,17 +508,15 @@ async def _retrieve_and_format(
         )
     else:
         rows = rows[:top_k]
-    return _format_sources(req, rows, audiences, chosen_market)
+    return list(rows), audiences, chosen_market
 
 
-def _format_sources(
-    req: QueryRequest,
+def _source_blocks(
     rows: list[Any],
     audiences: dict[str, dict[str, list]],
-    chosen_market: str | None,
-) -> tuple[list[Citation], str]:
-    """The citations and the user message for the retrieved rows. Pure, so the
-    "no markets, no change" promise below is testable without a database."""
+) -> tuple[list[Citation], list[str], bool]:
+    """The citations and numbered passages for the retrieved rows, and whether
+    any of them is limited to a market."""
     # Marks and guidance only when something is limited to a market: a corpus
     # without markets, or an answer drawn only from documents for everyone, gets
     # exactly the prompt it always did.
@@ -532,7 +548,18 @@ def _format_sources(
                 audience=CitationAudience(**browser_audience) if browser_audience else None,
             )
         )
+    return citations, blocks, limited
 
+
+def _format_sources(
+    req: QueryRequest,
+    rows: list[Any],
+    audiences: dict[str, dict[str, list]],
+    chosen_market: str | None,
+) -> tuple[list[Citation], str]:
+    """The citations and the user message for the retrieved rows. Pure, so the
+    "no markets, no change" promise above is testable without a database."""
+    citations, blocks, limited = _source_blocks(rows, audiences)
     # Ahead of the sources: after them, an answer on All markets followed source
     # [1] and gave Sweden's mileage rate alone, with the Group's rate right there.
     guidance = market_guidance(chosen_market) + "\n\n" if limited else ""
@@ -696,6 +723,136 @@ async def _run_stream(
     yield _ndjson(done)
 
 
+# --- Search only: the Claude connector (services/mcp) ------------------------------------
+# The same retrieval as /query - market filter, hybrid search, rerank - but the
+# passages themselves come back instead of an answer: Claude writes the answer.
+
+class SearchRequest(BaseModel):
+    query: str = Field(..., min_length=2, max_length=500)
+    # A market code from /markets, or "all" for every market.
+    market: str = Field(..., pattern=r"^([A-Z]{2}|all)$")
+    max_results: int = Field(default=6, ge=1, le=10)
+    # False keeps test traffic out of the question log, as on /query.
+    log: bool = True
+
+
+class Passage(BaseModel):
+    n: int
+    document_id: str
+    filename: str
+    page_number: int | None
+    heading: str | None
+    # Who the document applies to, e.g. "Sweden" or "Scandinavia (Denmark,
+    # Norway, Sweden)"; None when it is for everyone.
+    applies_to: str | None
+    text: str
+    score: float
+
+
+class SearchResponse(BaseModel):
+    market: str
+    market_name: str | None
+    # How to read the "applies to" marks; only when a passage is market-limited.
+    guidance: str | None
+    passages: list[Passage]
+
+
+MARKETS_SQL = "SELECT code, name FROM markets ORDER BY name"
+
+
+async def _markets() -> list[dict[str, str]]:
+    """Every market, by name. None set up (or no markets tables yet) is an
+    empty list: then only "all" is valid."""
+    try:
+        async with session_scope() as session:
+            found = (await session.execute(text(MARKETS_SQL))).mappings().all()
+    except ProgrammingError as exc:
+        if not _undefined_table(exc):
+            raise
+        return []
+    return [{"code": r["code"], "name": r["name"]} for r in found]
+
+
+@app.get("/markets", dependencies=[Depends(require_service_key)])
+async def markets() -> dict[str, Any]:
+    return {"markets": await _markets()}
+
+
+def _passages(rows: list[Any], audiences: dict[str, dict[str, list]]) -> list[Passage]:
+    return [
+        Passage(
+            n=i,
+            document_id=str(r["document_id"]),
+            filename=r["original_filename"],
+            page_number=r["page_number"],
+            heading=r["heading"],
+            applies_to=prompt_label(audiences.get(str(r["document_id"]))),
+            text=r["content"],
+            score=round(float(r["score"]), 4),
+        )
+        for i, r in enumerate(rows, start=1)
+    ]
+
+
+@app.post("/search", response_model=SearchResponse, dependencies=[Depends(require_service_key)])
+async def search(body: SearchRequest, request: Request) -> SearchResponse:
+    known = await _markets()
+    if body.market != "all" and body.market not in {m["code"] for m in known}:
+        valid = ", ".join([f"{m['code']} ({m['name']})" for m in known] + ["all"])
+        raise HTTPException(400, f"unknown market {body.market!r}; valid markets: {valid}")
+    req = QueryRequest(
+        question=body.query,
+        market=None if body.market == "all" else body.market,
+        top_k=body.max_results,
+        log=body.log,
+    )
+    rows, audiences, chosen_market = await _retrieve(
+        req, request.app.state.embedder, llm=request.app.state.llm
+    )
+    passages = _passages(rows, audiences)
+    limited = any(p.applies_to for p in passages)
+    if _new_answer_id(req):
+        _in_background(_record_search(req, passages))
+    return SearchResponse(
+        market=body.market,
+        market_name=chosen_market,
+        guidance=market_guidance(chosen_market) if limited else None,
+        passages=passages,
+    )
+
+
+async def _record_search(req: QueryRequest, passages: list[Passage]) -> None:
+    """One anonymous row per connector search, so Insights shows what people ask
+    in Claude too. There is no answer to store or check: Claude writes it."""
+    global _log_retry_at
+    if time.monotonic() < _log_retry_at:
+        return
+    try:
+        async with session_scope() as session:
+            await session.execute(
+                text(SEARCH_INSERT_SQL),
+                {
+                    "id": str(uuid.uuid4()),
+                    "question": req.question,
+                    "lang": detect_language(req.question),
+                    "market": req.market,
+                    "sources": json.dumps(sources_of(passages)),
+                    "coverage": "searched" if passages else "no_hits",
+                },
+            )
+    except ProgrammingError as exc:
+        # 42P01: no answer_log at all (06); 42703: no channel column yet (07).
+        orig = exc.orig
+        code = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+        if code in ("42P01", "42703"):
+            log.warning("searches are not being logged (apply migrations 06 and 07)")
+            _log_retry_at = time.monotonic() + _LOG_RETRY_SECONDS
+            return
+        log.warning("could not log a search: %s", exc)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not log a search: %s", exc)
+
+
 # --- The question log (answer_log.py) ---------------------------------------------------
 # Never slows or breaks an answer: it runs after the answer has been sent, in
 # the background, and any failure is a warning. Before migration 06 the table is
@@ -831,6 +988,22 @@ async def answer_feedback(answer_id: uuid.UUID, body: FeedbackBody) -> dict[str,
     raise HTTPException(404, "answer not found")
 
 
+async def _insights_rows(session: Any, clause: str, params: dict[str, Any]) -> list[Any]:
+    """The logged rows, with the channel they came through. Before migration 07
+    there is no channel column; every row is then from the web chat."""
+    try:
+        sql = INSIGHTS_SQL.format(market=clause, channel="channel")
+        return (await session.execute(text(sql), params)).mappings().all()
+    except ProgrammingError as exc:
+        orig = exc.orig
+        if (getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)) != "42703":
+            raise
+        # The failed statement aborted the transaction; start a fresh one.
+        await session.rollback()
+    sql = INSIGHTS_SQL.format(market=clause, channel="'web'")
+    return (await session.execute(text(sql), params)).mappings().all()
+
+
 @app.get("/insights", dependencies=[Depends(require_service_key)])
 async def insights(
     days: int = Query(default=30, ge=1, le=365),
@@ -849,7 +1022,7 @@ async def insights(
         clause, params["market"] = "AND market = :market", market
     try:
         async with session_scope() as session:
-            found = (await session.execute(text(INSIGHTS_SQL.format(market=clause)), params)).mappings().all()
+            found = await _insights_rows(session, clause, params)
             rows = []
             for r in found:
                 row = dict(r)

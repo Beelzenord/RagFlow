@@ -64,6 +64,9 @@ load_azure_env() {
   WEB_APP="${PREFIX}-web"
   INGEST_APP="${PREFIX}-ingestion"
   QUERY_APP="${PREFIX}-query"
+  # The Claude documents connector (services/mcp). Optional: only set up and
+  # deployed when MCP_PUBLIC_URL is set.
+  MCP_APP="${PREFIX}-mcp"
 
   ACR_LOGIN_SERVER="${ACR_NAME}.azurecr.io"
   POSTGRES_FQDN="${POSTGRES_SERVER}.postgres.database.azure.com"
@@ -105,6 +108,20 @@ require_easy_auth() {
   if [[ "$action" == "AllowAnonymous" ]]; then
     echo "  warning: unauthenticatedClientAction=AllowAnonymous - set it to RedirectToLoginPage" >&2
   fi
+}
+
+mcp_enabled() {
+  [[ -n "${MCP_PUBLIC_URL:-}" ]]
+}
+
+# The connector's sign-in settings; see infra/README.md "Claude connector".
+require_mcp_settings() {
+  mcp_enabled || return 0
+  need MCP_AUTH_TENANT_ID
+  need MCP_AUTH_AUDIENCE
+  need MCP_AUTH_ALLOWED_CLIENT_IDS
+  need MCP_AUTH_SCOPES
+  [[ "$MCP_PUBLIC_URL" == https://*/mcp ]] || die "MCP_PUBLIC_URL must be https://<host>/mcp"
 }
 
 acr_creds() {

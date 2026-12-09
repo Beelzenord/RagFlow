@@ -10,6 +10,7 @@ acr_creds
 # Before the builds, so a missing Easy Auth setup fails in seconds rather than
 # after three container images.
 require_easy_auth
+require_mcp_settings
 
 SHA="$(git -C "$REPO_ROOT" rev-parse --short HEAD)"
 echo "deploying $SHA to $RESOURCE_GROUP  (auth: $AUTH_MODE)"
@@ -30,6 +31,9 @@ build() {
 build web services/web/Dockerfile
 build ingestion services/ingestion/Dockerfile
 build query services/query/Dockerfile
+if mcp_enabled; then
+  build mcp services/mcp/Dockerfile
+fi
 
 set_registry() {
   local name="$1"
@@ -183,6 +187,40 @@ az containerapp ingress update \
     --target-port 8080 \
     --output none
 
+# The Claude connector. Kept warm (min 1): Claude waits on it mid-answer.
+if mcp_enabled; then
+  echo "→ update $MCP_APP"
+  set_registry "$MCP_APP"
+  az containerapp secret set --name "$MCP_APP" --resource-group "$RESOURCE_GROUP" \
+    --secrets "service-api-key=$SERVICE_API_KEY" --output none
+  az containerapp update \
+    --name "$MCP_APP" \
+    --resource-group "$RESOURCE_GROUP" \
+    --image "$ACR_LOGIN_SERVER/mcp:$SHA" \
+    --set-env-vars \
+      "AUTH_MODE=entra" \
+      "APP_ENV=production" \
+      "MCP_PUBLIC_URL=$MCP_PUBLIC_URL" \
+      "AUTH_TENANT_ID=$MCP_AUTH_TENANT_ID" \
+      "AUTH_AUDIENCE=$MCP_AUTH_AUDIENCE" \
+      "AUTH_ALLOWED_CLIENT_IDS=$MCP_AUTH_ALLOWED_CLIENT_IDS" \
+      "AUTH_SCOPES=$MCP_AUTH_SCOPES" \
+      "QUERY_URL=http://$QUERY_APP" \
+      "SERVICE_API_KEY=secretref:service-api-key" \
+      "MCP_RATE_LIMIT_PER_MINUTE=${MCP_RATE_LIMIT_PER_MINUTE:-60}" \
+      "MCP_LOG_SEARCHES=${MCP_LOG_SEARCHES:-true}" \
+    --min-replicas 1 \
+    --max-replicas 2 \
+    --output none
+  az containerapp ingress update \
+    --name "$MCP_APP" \
+    --resource-group "$RESOURCE_GROUP" \
+    --target-port 8003 \
+    --type external \
+    --allow-insecure false \
+    --output none
+fi
+
 FQDN="$(az containerapp show --name "$WEB_APP" --resource-group "$RESOURCE_GROUP" --query properties.configuration.ingress.fqdn -o tsv)"
 echo
 echo "Deployed $SHA"
@@ -195,5 +233,10 @@ else
   echo "Sign in as ${ADMIN_USERNAME:-admin} with the ADMIN_PASSWORD from $ENV_FILE."
 fi
 echo
+if mcp_enabled; then
+  MCP_FQDN="$(az containerapp show --name "$MCP_APP" --resource-group "$RESOURCE_GROUP" --query properties.configuration.ingress.fqdn -o tsv)"
+  echo "Claude connector: $MCP_PUBLIC_URL  (container app: https://$MCP_FQDN/mcp)"
+  echo
+fi
 echo "First boot: the Documents list is empty. That is the new cloud database,"
 echo "not a broken UI. Upload a small PDF, wait for completed/degraded, then ask."

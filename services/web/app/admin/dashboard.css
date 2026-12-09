@@ -2169,6 +2169,12 @@ dialog h2 {
   margin: 0 6px;
 }
 
+/* Asked in Claude through the documents connector. */
+.ins-channel {
+  color: var(--text);
+  font-weight: 600;
+}
+
 .ins-down {
   display: inline-flex;
   align-items: center;

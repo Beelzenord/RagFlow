@@ -12,7 +12,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
-from scoring import detect_language, says_not_covered, score, summarise  # noqa: E402
+from scoring import detect_language, says_not_covered, score, score_search, summarise  # noqa: E402
 
 ROOT = HERE.parent
 
@@ -143,3 +143,27 @@ class CaseFileTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SearchScoringTests(unittest.TestCase):
+    """score_search: what the Claude connector's /search must get right."""
+
+    CASE = {"id": "x", "question": "q", "market": "SE", "documents": ["sick-leave-policy-sweden.pdf"]}
+
+    def test_expected_document_and_right_market_passes(self):
+        passages = [{"filename": "sick-leave-policy-sweden.pdf", "applies_to": "Sweden"},
+                    {"filename": "handbook.pdf", "applies_to": None}]
+        self.assertTrue(score_search(self.CASE, passages, "Sweden")["passed"])
+
+    def test_another_markets_passage_fails(self):
+        passages = [{"filename": "sick-leave-policy-sweden.pdf", "applies_to": "Sweden"},
+                    {"filename": "sick-leave-norway.pdf", "applies_to": "Norway"}]
+        verdict = score_search(self.CASE, passages, "Sweden")
+        self.assertFalse(verdict["checks"]["market"])
+
+    def test_a_group_naming_the_market_counts(self):
+        passages = [{"filename": "sick-leave-policy-sweden.pdf", "applies_to": "Scandinavia (Denmark, Norway, Sweden)"}]
+        self.assertTrue(score_search(self.CASE, passages, "Sweden")["checks"]["market"])
+
+    def test_missing_document_fails_retrieval(self):
+        self.assertFalse(score_search(self.CASE, [], "Sweden")["checks"]["retrieval"])

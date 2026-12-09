@@ -108,6 +108,29 @@ services:
       postgres:
         condition: service_healthy
 
+  # The Claude documents connector, for local testing only (AUTH_MODE=dev: no
+  # Entra; mint a token with `docker compose exec mcp python -m app.dev_token`).
+  # Off by default: `docker compose --profile mcp up -d mcp`.
+  mcp:
+    profiles: ["mcp"]
+    build:
+      context: .
+      dockerfile: services/mcp/Dockerfile
+    container_name: rag-mcp
+    restart: unless-stopped
+    environment:
+      AUTH_MODE: dev
+      APP_ENV: development
+      MCP_PUBLIC_URL: http://localhost:${MCP_PORT:-8003}/mcp
+      MCP_ALLOWED_HOSTS: localhost:${MCP_PORT:-8003},127.0.0.1:${MCP_PORT:-8003}
+      QUERY_URL: http://query:8002
+      SERVICE_API_KEY: ${SERVICE_API_KEY}
+      MCP_LOG_SEARCHES: ${MCP_LOG_SEARCHES:-true}
+    ports:
+      - "127.0.0.1:${MCP_PORT:-8003}:8003"
+    depends_on:
+      - query
+
   web:
     build:
       context: .
