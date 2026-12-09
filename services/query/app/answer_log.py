@@ -31,9 +31,11 @@ COVERAGE_SYSTEM = (
 COVERAGE_MAX_TOKENS = 4
 COVERAGE_TIMEOUT_S = 8.0
 
-COVERAGES = ("answered", "partial", "not_covered", "no_hits")
+# "searched": a search from the Claude connector that found passages. Claude
+# wrote the answer, so whether it answered is not known here.
+COVERAGES = ("answered", "partial", "not_covered", "no_hits", "searched")
 # Worst first: what an admin should look at.
-_SEVERITY = {"no_hits": 0, "not_covered": 1, "partial": 2, "answered": 3, None: 4}
+_SEVERITY = {"no_hits": 0, "not_covered": 1, "partial": 2, "answered": 3, "searched": 3, None: 4}
 NEEDS_ATTENTION = {"no_hits", "not_covered", "partial"}
 
 
@@ -67,10 +69,15 @@ COVERAGE_SQL = "UPDATE answer_log SET coverage = :coverage WHERE id = :id AND co
 FEEDBACK_SQL = (
     "UPDATE answer_log SET rating = :rating, comment = :comment, rated_at = now() WHERE id = :id"
 )
+# A search from the Claude connector (channel "claude", migration 07): no answer.
+SEARCH_INSERT_SQL = (
+    "INSERT INTO answer_log (id, question, lang, market, answer, sources, coverage, channel) "
+    "VALUES (:id, :question, :lang, :market, '', CAST(:sources AS jsonb), :coverage, 'claude')"
+)
 PURGE_SQL = "DELETE FROM answer_log WHERE created_at < now() - make_interval(days => :days)"
 INSIGHTS_SQL = (
     "SELECT id::text AS id, created_at, question, lang, market, voice, answer, sources, "
-    "coverage, rating, comment FROM answer_log "
+    "coverage, rating, comment, {channel} AS channel FROM answer_log "
     "WHERE created_at >= now() - make_interval(days => :days) {market} "
     "ORDER BY created_at DESC LIMIT :cap"
 )
@@ -136,7 +143,10 @@ def summarize(rows: Iterable[Mapping[str, Any]]) -> dict[str, int]:
             counts["up"] += 1
         elif r.get("rating") == -1:
             counts["down"] += 1
-    keys = ("total", "answered", "partial", "not_covered", "no_hits", "pending", "up", "down")
+        if r.get("channel") == "claude":
+            counts["claude"] += 1
+    keys = ("total", "answered", "partial", "not_covered", "no_hits", "searched", "pending", "up", "down",
+            "claude")
     return {k: counts.get(k, 0) for k in keys}
 
 
@@ -154,6 +164,7 @@ def group_questions(rows: Iterable[Mapping[str, Any]], attention_only: bool = Tr
                 "count": 0,
                 "last_asked": _iso(r.get("created_at")),
                 "markets": set(),
+                "channels": set(),
                 "coverage": Counter(),
                 "worst": None,
                 "up": 0,
@@ -164,7 +175,11 @@ def group_questions(rows: Iterable[Mapping[str, Any]], attention_only: bool = Tr
                 "_sources": Counter(),
             }
         g["count"] += 1
+        # Searches from Claude store no answer: show the newest one there is.
+        if not g["answer"] and r.get("answer"):
+            g["answer"] = r["answer"]
         g["markets"].add(r.get("market") or "")
+        g["channels"].add(r.get("channel") or "web")
         cov = r.get("coverage")
         g["coverage"][cov or "pending"] += 1
         if _SEVERITY.get(cov, 4) < _SEVERITY.get(g["worst"], 4):
@@ -186,6 +201,7 @@ def group_questions(rows: Iterable[Mapping[str, Any]], attention_only: bool = Tr
             continue
         g["unanswered"] = unanswered
         g["markets"] = sorted(g["markets"])
+        g["channels"] = sorted(g["channels"])
         g["coverage"] = dict(g["coverage"])
         g["sources"] = [name for name, _ in g.pop("_sources").most_common(3) if name]
         out.append(g)

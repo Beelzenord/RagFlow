@@ -28,7 +28,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
-from scoring import score, summarise  # noqa: E402
+from scoring import score, score_search, summarise  # noqa: E402
 
 REPORTS = HERE / "reports"
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -188,6 +188,21 @@ def ask(query: str, key: str, case: dict) -> dict:
             "search_query": data.get("search_query")}
 
 
+def ask_search(query: str, key: str, case: dict) -> dict:
+    """The Claude connector's view: /search, passages instead of an answer."""
+    body = {"query": case["question"][:500], "market": case.get("market") or "all", "log": False}
+    started = time.monotonic()
+    status, data = request("POST", f"{query}/search", key, body)
+    took = round(time.monotonic() - started, 2)
+    if status == 400 and "unknown market" in str(data):
+        # /query treats an unknown market as "documents for everyone"; the
+        # connector only offers markets that exist, so there is nothing to ask.
+        return {"skipped": f"market {case.get('market')} is not set up", "seconds": took}
+    if status != 200 or not isinstance(data, dict):
+        return {"error": f"HTTP {status}: {data}", "passages": [], "seconds": took}
+    return {"passages": data.get("passages") or [], "market_name": data.get("market_name"), "seconds": took}
+
+
 def rescore(path: Path) -> int:
     """For a change to the scoring or to a case's patterns: no questions asked,
     no cost, no tags touched."""
@@ -237,6 +252,8 @@ def main() -> int:
     ap.add_argument("--repeat", type=int, default=1, help="ask each case this many times")
     ap.add_argument("--compare", type=Path, help="an earlier report to compare with")
     ap.add_argument("--skip-preflight", action="store_true")
+    ap.add_argument("--mode", choices=("answer", "search"), default="answer",
+                    help="answer: /query, as the chat; search: /search, as the Claude connector (retrieval and market checks only)")
     ap.add_argument("--rescore", type=Path,
                     help="score a saved report's answers again with the current cases and scoring - asks nothing")
     args = ap.parse_args()
@@ -274,9 +291,19 @@ def run_cases(args: argparse.Namespace, key: str, cases: list[dict]) -> int:
     results = []
     for case in cases:
         for attempt in range(args.repeat):
-            got = ask(args.query_url, key, case)
-            verdict = score(case, got["answer"], got["cited"]) if "error" not in got else {
-                "passed": False, "checks": {}, "reasons": [got["error"]]}
+            if args.mode == "search":
+                got = ask_search(args.query_url, key, case)
+                if "skipped" in got:
+                    print(f"SKIP  {case['id']:<24} {got['seconds']:>5}s  - {got['skipped']}")
+                    continue
+                verdict = score_search(case, got["passages"], got.get("market_name")) if "error" not in got else {
+                    "passed": False, "checks": {}, "reasons": [got["error"]]}
+                got = {**got, "cited": [p.get("filename") for p in got.get("passages") or []]}
+                got.pop("passages", None)
+            else:
+                got = ask(args.query_url, key, case)
+                verdict = score(case, got["answer"], got["cited"]) if "error" not in got else {
+                    "passed": False, "checks": {}, "reasons": [got["error"]]}
             results.append({"id": case["id"], "attempt": attempt + 1, **verdict, **got})
             mark = "PASS" if verdict["passed"] else "FAIL"
             why = "" if verdict["passed"] else "  - " + "; ".join(verdict["reasons"])
@@ -286,7 +313,8 @@ def run_cases(args: argparse.Namespace, key: str, cases: list[dict]) -> int:
     print("\n" + "  ".join(f"{name}: {rate(part)}" for name, part in summary.items()))
 
     REPORTS.mkdir(exist_ok=True)
-    path = REPORTS / f"{datetime.now():%Y%m%d-%H%M%S}.json"
+    suffix = "-search" if args.mode == "search" else ""
+    path = REPORTS / f"{datetime.now():%Y%m%d-%H%M%S}{suffix}.json"
     path.write_text(json.dumps({"summary": summary, "results": results}, ensure_ascii=False, indent=1))
     print(f"Report: {path.relative_to(ROOT)}")
     if args.compare:

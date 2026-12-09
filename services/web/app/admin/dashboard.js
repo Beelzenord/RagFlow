@@ -2605,6 +2605,9 @@ const COVERAGE = {
   not_covered: { key: "dashboard.covNotCovered", cls: "is-bad" },
   partial: { key: "dashboard.covPartial", cls: "is-warn" },
   answered: { key: "dashboard.covAnswered", cls: "is-ok" },
+  // Asked in Claude through the connector: Claude wrote the answer, so only
+  // that the documents had passages is known.
+  searched: { key: "dashboard.covSearched", cls: "" },
   pending: { key: "dashboard.covPending", cls: "" },
 };
 
@@ -2788,8 +2791,9 @@ function formatNumber(n) {
 
 function summaryCards(data) {
   const s = data.summary;
-  // Answers still being checked count towards neither side.
-  const checked = s.total - s.pending;
+  // Answers still being checked count towards neither side, nor do searches
+  // from Claude, whose answers are not checked here.
+  const checked = s.total - s.pending - (s.searched || 0);
   const notCovered = s.not_covered + s.no_hits;
   const answered = checked
     ? new Intl.NumberFormat(Lang.current, { style: "percent", maximumFractionDigits: 0 }).format(s.answered / checked)
@@ -2931,6 +2935,9 @@ function questionRow(g) {
         { class: "ins-q-meta" },
         el("span", { text: t("dashboard.askedTimes", { n: g.count }) }),
         marketNames(g.markets),
+        (g.channels || []).includes("claude")
+          ? el("span", { class: "ins-channel", title: t("dashboard.askedInClaudeTitle"), text: t("dashboard.askedInClaude") })
+          : null,
         timeNode(g.last_asked),
       ),
     ),
@@ -2964,7 +2971,10 @@ function questionDetail(g) {
           ...mix.map(([c, n]) => el("span", { class: `ins-pill ${COVERAGE[c]?.cls || ""}`.trim(), text: `${t(COVERAGE[c]?.key || COVERAGE.pending.key)} × ${n}` })),
         )
       : null,
-    section(t("dashboard.latestAnswer"), el("p", { class: "ins-answer", text: String(g.answer || "").replace(/\s*\[\d+\]/g, "") })),
+    // Asked only in Claude: Claude wrote the answer, and it is not stored.
+    g.answer
+      ? section(t("dashboard.latestAnswer"), el("p", { class: "ins-answer", text: String(g.answer).replace(/\s*\[\d+\]/g, "") }))
+      : null,
     section(
       t("dashboard.sourcesUsed"),
       g.sources.length
@@ -2999,7 +3009,7 @@ function exportInsights() {
   if (!groups.length) return;
   const head = [
     "question", "times_asked", "coverage", "unanswered", "thumbs_up", "thumbs_down",
-    "markets", "last_asked", "documents", "comments", "latest_answer",
+    "markets", "channels", "last_asked", "documents", "comments", "latest_answer",
   ];
   const rows = groups.map((g) => [
     g.question,
@@ -3009,6 +3019,7 @@ function exportInsights() {
     g.up,
     g.down,
     g.markets.map((m) => m || "all").join(" "),
+    (g.channels || ["web"]).join(" "),
     g.last_asked,
     g.sources.join("; "),
     g.comments.map((c) => c.text).join(" | "),

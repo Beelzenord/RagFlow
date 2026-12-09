@@ -23,7 +23,7 @@ jobs:
       fail-fast: false
       matrix:
         # The Dockerfiles run Python 3.11, so the tests do too.
-        service: [web, ingestion, query]
+        service: [web, ingestion, query, mcp]
     steps:
       - uses: actions/checkout@v4
 
@@ -42,7 +42,7 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          if [ "${{ matrix.service }}" != "web" ]; then pip install ./services/shared; fi
+          case "${{ matrix.service }}" in web|mcp) ;; *) pip install ./services/shared ;; esac
           pip install -r services/${{ matrix.service }}/requirements.txt
 
       - name: Unit tests

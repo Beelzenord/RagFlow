@@ -161,6 +161,42 @@ means pinging every ~4 minutes, which keeps a replica up around the clock
 anyway, but billed at the active rate rather than the cheaper idle rate a
 `minReplicas` replica gets — more expensive than simply pinning it, plus churn.
 
+## Claude connector (optional)
+
+`services/mcp` lets people with a company Claude seat search these documents
+from Claude. Claude signs them in with Microsoft (Entra), calls one read-only
+tool, `search_documents`, and writes the answer itself from the passages the
+query app's `/search` returns - with the same market filter as the chat.
+Searches show up in the Dashboard's Insights with a "Claude" tag (anonymous,
+like the chat's questions; `MCP_LOG_SEARCHES=false` turns that off).
+
+It is skipped unless `MCP_PUBLIC_URL` is set in `azure.env`. To set it up:
+
+1. **Pick the address** on a domain verified in the tenant, e.g.
+   `https://docs-mcp.rahmqvist.com/mcp`. That full URL is `MCP_PUBLIC_URL`.
+2. **API registration** (the connector itself), as for rsr-mcp-sql
+   (its `docs/deploy-azure.md` 2.1): Application ID URI = `MCP_PUBLIC_URL`
+   exactly, access token version 2, a delegated scope `access_as_user`.
+   Its client ID is `MCP_AUTH_AUDIENCE`; `MCP_AUTH_SCOPES` is
+   `<MCP_PUBLIC_URL>/access_as_user`. In Enterprise applications, set
+   **Assignment required = Yes** and assign the group that may use it - that
+   is the access control; the code has no roles.
+3. **Claude registration** (rsr-mcp-sql 2.2): a web app with redirect URI
+   `https://claude.ai/api/mcp/auth_callback` and a client secret, given
+   `access_as_user` on the API with admin consent plus `openid profile
+   offline_access`. Its client ID goes in `MCP_AUTH_ALLOWED_CLIENT_IDS`.
+4. `./infra/up.sh` (creates `ragflow-mcp`), `./infra/migrate.sh` (migration 07)
+   and `./infra/deploy.sh`.
+5. **Custom domain**: `az containerapp hostname add` and `hostname bind` with a
+   managed certificate for `ragflow-mcp`, after the DNS records (rsr-mcp-sql
+   3.6). Check: `curl -i $MCP_PUBLIC_URL` → `401` with `resource_metadata=`.
+6. **Claude**: Organization settings → Connectors → add a custom connector with
+   `MCP_PUBLIC_URL` and the Claude registration's client ID and secret.
+
+Locally: `docker compose --profile mcp up -d mcp` runs it with a dev sign-in on
+<http://localhost:8003/mcp>; `docker compose exec mcp python -m app.dev_token`
+prints a bearer token for it.
+
 ## What these scripts do not do
 
 They do not apply `03`/`04` (already in `02` on a fresh database). They do apply `05` (markets) and `06` (the question log), which are safe to re-run, so running `migrate.sh` again upgrades a database that predates them. They do not copy your local corpus, do not create n8n/Redis/Azure OpenAI, and do not add GitHub Actions. They do not create the Entra app registration or the access group either — that part is the portal steps above; the scripts only verify Easy Auth is on.
